@@ -289,9 +289,9 @@ class WittyOneDeviceData:
         super().__init__()
         self.logger = logger
         self.static_properties: WittyOneStaticProperties | None = None
-        # Pair only on the first update, or when the charger refuses a read for
-        # lack of authorization/encryption. Pairing is bounded to PAIR_TIMEOUT
-        # seconds so a proxy that never answers does not block the update for 30 s.
+        # Pair proactively on each update (bounded to PAIR_TIMEOUT seconds).
+        # If the proxy does not answer pairing (issue #122), switch to lazy
+        # pairing and only pair when the charger refuses a read.
         self._need_pair: bool = True
 
     async def _clear_cache(self, client: BleakClient) -> None:
@@ -307,7 +307,6 @@ class WittyOneDeviceData:
         """Pair with the device, with a short timeout."""
         async with asyncio.timeout(PAIR_TIMEOUT):
             await client.pair()
-        self._need_pair = False
 
     async def _read_all(self, client: BleakClient) -> WittyOneDevice:
         """Read static (first time) and dynamic data."""
@@ -349,13 +348,23 @@ class WittyOneDeviceData:
         )
         try:
             if self._need_pair:
-                await self._pair(client)
+                try:
+                    await self._pair(client)
+                except TimeoutError:
+                    # Proxy did not answer pairing (issue #122): avoid blocking
+                    # future updates unless the charger refuses a read.
+                    self._need_pair = False
+                    self.logger.debug(
+                        "Pairing timed out after %ss, continuing without pairing",
+                        PAIR_TIMEOUT,
+                    )
             try:
                 device = await self._read_all(client)
             except BleakError as err:
                 if not _is_auth_error(err):
                     raise
-                # The charger requires an authenticated link: pair and retry once.
+                # The charger requires an authenticated link on reconnect:
+                # keep pairing proactively, pair now, and retry once.
                 self._need_pair = True
                 if not client.is_connected:
                     raise
