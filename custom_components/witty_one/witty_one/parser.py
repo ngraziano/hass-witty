@@ -307,8 +307,8 @@ class WittyOneDeviceData:
             except Exception:
                 self.logger.exception("Fail to read static info")
                 self.logger.warning(
-                    'try to add CONFIG_BT_GATTC_MAX_CACHE_CHAR: "80"'
-                    " to sdkconfig_options if you use esphome"
+                    'try to add max_discovered_characteristics: 130'
+                    " to esp32_ble if you use esphome ble proxy"
                 )
                 if callable(getattr(client, "clear_cache", None)):
                     await client.clear_cache()  # pyright: ignore[reportAttributeAccessIssue]
