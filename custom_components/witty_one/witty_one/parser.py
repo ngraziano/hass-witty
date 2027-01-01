@@ -345,6 +345,7 @@ class WittyOneDeviceData:
             BleakClientWithServiceCache,
             ble_device,
             ble_device.name or ble_device.address,
+            use_services_cache=False,
         )
         try:
             if self._need_pair:
