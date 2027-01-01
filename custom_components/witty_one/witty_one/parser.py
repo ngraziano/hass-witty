@@ -6,8 +6,8 @@ import struct
 from typing import TYPE_CHECKING, Any
 
 from bleak import BleakClient
-from bleak.exc import BleakError
-from bleak_retry_connector import establish_connection
+from bleak.exc import BleakCharacteristicNotFoundError, BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from .const import (
     AMBIENT_TEMP_UUID,
@@ -135,13 +135,8 @@ def _unpack_from(fmt: str, buffer: bytearray, property_name: str) -> tuple[Any, 
 
 
 async def _read_static_properties(client: BleakClient) -> WittyOneStaticProperties:
-    (
-        name,
-        model,
-    ) = await asyncio.gather(
-        _read_string(client, NAME_UUID),
-        _read_string(client, MODEL_UUID),
-    )
+    name = await _read_string(client, NAME_UUID)
+    model = await _read_string(client, MODEL_UUID)
     return WittyOneStaticProperties(
         name=name,
         model=model,
@@ -275,10 +270,16 @@ def _is_auth_error(err: Exception) -> bool:
     return any(marker in text for marker in _AUTH_ERROR_MARKERS)
 
 
+def _is_char_not_found_error(err: Exception) -> bool:
+    """Return True if the error indicates a missing cached characteristic."""
+    return (
+        isinstance(err, BleakCharacteristicNotFoundError)
+        or "was not found" in str(err).lower()
+    )
+
+
 class WittyOneDeviceData:
     """Data for Witty One device."""
-
-    static_properties: WittyOneStaticProperties | None = None
 
     def __init__(
         self,
@@ -287,11 +288,20 @@ class WittyOneDeviceData:
         """Initialize the WittyOneDeviceData with a logger."""
         super().__init__()
         self.logger = logger
+        self.static_properties: WittyOneStaticProperties | None = None
+        # Pair only on the first update, or when the charger refuses a read for
+        # lack of authorization/encryption. Pairing is bounded to PAIR_TIMEOUT
+        # seconds so a proxy that never answers does not block the update for 30 s.
+        self._need_pair: bool = True
 
-    # Pair only on the first update, or when the charger refuses a read for
-    # lack of authorization/encryption. Pairing is bounded to PAIR_TIMEOUT
-    # seconds so a proxy that never answers does not block the update for 30 s.
-    _need_pair: bool = True
+    async def _clear_cache(self, client: BleakClient) -> None:
+        """Clear cached GATT services when supported by the client backend."""
+        if not isinstance(client, BleakClientWithServiceCache):
+            return
+        try:
+            await client.clear_cache()
+        except BleakError as err:
+            self.logger.debug("Failed to clear BLE service cache: %s", err)
 
     async def _pair(self, client: BleakClient) -> None:
         """Pair with the device, with a short timeout."""
@@ -307,37 +317,35 @@ class WittyOneDeviceData:
             except Exception:
                 self.logger.exception("Fail to read static info")
                 self.logger.warning(
-                    'try to add max_discovered_characteristics: 130'
+                    "try to add max_discovered_characteristics: 130"
                     " to esp32_ble if you use esphome ble proxy"
                 )
-                if callable(getattr(client, "clear_cache", None)):
-                    await client.clear_cache()  # pyright: ignore[reportAttributeAccessIssue]
+                await self._clear_cache(client)
                 raise
 
         device = WittyOneDevice(static_information=self.static_properties)
 
         try:
-            (
-                device.general,
-                device.energies,
-                device.phases_states,
-                device.current_session,
-            ) = await asyncio.gather(
-                _read_general_state(client),
-                _read_energy(client),
-                _read_phases_state(client),
-                _current_session(client),
-            )
-        except ParseError:
-            self.logger.exception("Fail to read dynamic info, cache cleared, try again")
-            if callable(getattr(client, "clear_cache", None)):
-                await client.clear_cache()  # pyright: ignore[reportAttributeAccessIssue]
+            device.general = await _read_general_state(client)
+            device.energies = await _read_energy(client)
+            device.phases_states = await _read_phases_state(client)
+            device.current_session = await _current_session(client)
+        except (ParseError, BleakError) as err:
+            if isinstance(err, ParseError) or _is_char_not_found_error(err):
+                self.logger.exception(
+                    "Fail to read dynamic info, cache cleared, try again"
+                )
+                await self._clear_cache(client)
             raise
         return device
 
     async def update_device(self, ble_device: BLEDevice) -> WittyOneDevice:
         """Update the device."""
-        client = await establish_connection(BleakClient, ble_device, ble_device.address)
+        client = await establish_connection(
+            BleakClientWithServiceCache,
+            ble_device,
+            ble_device.name or ble_device.address,
+        )
         try:
             if self._need_pair:
                 await self._pair(client)
@@ -354,7 +362,10 @@ class WittyOneDeviceData:
                 await self._pair(client)
                 device = await self._read_all(client)
         finally:
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except (BleakError, TimeoutError) as err:
+                self.logger.debug("Error while disconnecting client: %s", err)
 
         return device
 
