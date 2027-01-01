@@ -5,7 +5,6 @@ import dataclasses
 import struct
 from typing import TYPE_CHECKING, Any
 
-from bleak import BleakClient
 from bleak.exc import BleakCharacteristicNotFoundError, BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
     from logging import Logger
     from uuid import UUID
 
+    from bleak import BleakClient
     from bleak.backends.device import BLEDevice
 
 
